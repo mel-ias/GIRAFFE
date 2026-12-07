@@ -297,26 +297,6 @@ private:
 	}
 
 
-	/**
-	 * @brief Filters pairs of 2D image points and their corresponding 3D points based on Euclidean distance.
-	 *
-	 * This function iterates over two lists of 2D image points and filters them by comparing each pair's
-	 * distance to a specified threshold. Points within the threshold distance are retained along with
-	 * their 3D coordinates and indices. This is useful for eliminating outliers in 3D referencing.
-	 *
-	 * @param[in] list1             First list of 2D image points (e.g., original points).
-	 * @param[in] list2             Second list of 2D image points (e.g., projected points).
-	 * @param[in] list2_3d          Corresponding list of 3D points for the second list.
-	 * @param[in] distanceThreshold Maximum allowable Euclidean distance for a pair to be retained.
-	 *
-	 * @return FilteredData         A structure containing filtered indices, 2D points from list1 and list2,
-	 *                              and their corresponding 3D points from list2_3d.
-	 */
-	FilteredData filter_pts_by_distance(
-		const std::vector<cv::Point2d>& list1,
-		const std::vector<cv::Point2d>& list2,
-		const std::vector<cv::Point3d>& list2_3d,
-		double distanceThreshold = 2.0);
 
 
 	

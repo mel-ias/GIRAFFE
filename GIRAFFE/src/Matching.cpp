@@ -501,130 +501,134 @@ cv::Mat Matching::ransac_test(std::vector<cv::Point2d>& _points1, std::vector<cv
 	// Return the final fundamental matrix
 	return fundamental;
 }
+void Matching::image_points_3D_referencing(
+	std::vector<std::vector<cv::Point2d>>& input_image_points,
+	std::vector<cv::Point3d>& synth_pts_3D,
+	cv::Mat& in_image_4_color,
+	cv::Mat& camera_matrix,
+	cv::Mat& dist_coeffs,
+	cv::Mat& rvec_cc_orig_copy,
+	cv::Mat& tvec_cc_orig_copy,
+	double shift_x, double shift_y, double shift_z,
+	bool export_pcl,
+	std::vector<std::string> file_name_image_points)
+{
+	Model model = Model(_logfile);
 
+	// Parameter der Strahlzuordnung
+	Model::RayParams ray_prm;
+	ray_prm.tol_px = 2.0;     // Kegelöffnung in Pixeln
+	ray_prm.depth_band_rel = 0.02;    // Tiefenband der vordersten Gruppe, relativ zur Tiefe
+	ray_prm.min_support = 1;       // bei verrauschter Wolke 2-3
+	ray_prm.fit_plane = true;
+	ray_prm.plane_radius_px = 6.0;
+	ray_prm.plane_min_pts = 6;
+	ray_prm.plane_max_rms = 0.05;    // Einheiten der Punktwolke -> an Rauschen anpassen
+	ray_prm.plane_min_cos = 0.2;
+	ray_prm.plane_max_extrap = 1.5;
 
-void Matching::image_points_3D_referencing(std::vector<std::vector<cv::Point2d>>& input_image_points, std::vector<cv::Point3d>& synth_pts_3D, cv::Mat& in_image_4_color, cv::Mat& camera_matrix, cv::Mat& dist_coeffs, cv::Mat& rvec_cc_orig_copy, cv::Mat& tvec_cc_orig_copy, double shift_x, double shift_y, double shift_z, bool export_pcl, std::vector<std::string> file_name_image_points) {
-
-	std::stringstream log_statistics;
-
-	Model model = Model(_logfile); // Initialize model with logging
+	// Farben einmalig (unabhängig vom Trajektorien-Set)
 	std::vector<cv::Vec3b> point_cloud_color;
 	std::vector<cv::Point2d> image_coordinates_color;
-	double distance_threshold_img_to_proj_img = 2.0; // pixels
+	model.get_color_for(synth_pts_3D, in_image_4_color, point_cloud_color, image_coordinates_color,
+		camera_matrix, dist_coeffs, rvec_cc_orig_copy, tvec_cc_orig_copy);
 
-	// Process each set of input image points separately
+	if (export_pcl) {
+		_logfile->append(TAG + "---- export 3D point cloud ----");
+		model.export_point_cloud_recolored(_working_dir_matching, synth_pts_3D, point_cloud_color,
+			image_coordinates_color, shift_x, shift_y, shift_z);
+	}
+
+	// Jedes Trajektorien-Set einzeln über Bildstrahlen referenzieren
 	for (size_t idx = 0; idx < input_image_points.size(); ++idx) {
-		std::vector<cv::Point2d> img_pts_2D_undistort_normalized_coordinates;
-		std::vector<cv::Point2d> img_pts_2D_undistort_image_coordinates;
-
 		const auto& points_set = input_image_points[idx];
 
-		if (!points_set.empty()) {
-			// Undistort input 2D image points to normalized coordinates
-			cv::undistortPoints(points_set, img_pts_2D_undistort_normalized_coordinates, camera_matrix, dist_coeffs);
-
-			// Convert normalized coordinates back to image space using the camera matrix
-			for (const cv::Point2d& p : img_pts_2D_undistort_normalized_coordinates) {
-				img_pts_2D_undistort_image_coordinates.emplace_back(
-					camera_matrix.at<double>(0, 0) * p.x + camera_matrix.at<double>(0, 2),
-					camera_matrix.at<double>(1, 1) * p.y + camera_matrix.at<double>(1, 2)
-				);
-			}
-		}
-		else {
-			_logfile->append(TAG + "no image points to reference provided for set " + std::to_string(idx) + ", will only color point cloud");
-			continue; // Skip further processing if no points are provided in this set
+		if (points_set.empty()) {
+			_logfile->append(TAG + "no image points to reference provided for set " + std::to_string(idx));
+			continue;
 		}
 
-		// Project the synthetic 3D points to image space and retrieve colors for each point
-		Model::ReferencedPoints referenced_points = model.get_color_for(synth_pts_3D, in_image_4_color, point_cloud_color, image_coordinates_color, 1.0, camera_matrix, dist_coeffs, rvec_cc_orig_copy, tvec_cc_orig_copy, points_set);
+		Model::ReferencedPoints ref = model.reference_points_by_rays(
+			synth_pts_3D, camera_matrix, dist_coeffs, rvec_cc_orig_copy, tvec_cc_orig_copy,
+			in_image_4_color.size(), points_set, ray_prm);
 
-		// Export recolored 3D point cloud if required
-		if (export_pcl && idx == 0) {
-			_logfile->append(TAG + "---- export 3D point cloud ----");
-			model.export_point_cloud_recolored(_working_dir_matching, synth_pts_3D, point_cloud_color, image_coordinates_color, shift_x, shift_y, shift_z);
+		if (ref.cloud_idx.empty()) {
+			_logfile->append(TAG + "no ray hits for set " + std::to_string(idx));
+			continue;
 		}
 
-		// Check if 3D referencing succeeded for the current set
-		if (!referenced_points.corresponding_3D_image_pts_from_point_cloud.empty()) {
-			// Filter outliers based on distance threshold
-			Matching::FilteredData filtered_data = filter_pts_by_distance(points_set, referenced_points.corresponding_2D_image_pts_from_point_cloud, referenced_points.corresponding_3D_image_pts_from_point_cloud, distance_threshold_img_to_proj_img);
+		// Reprojektion der referenzierten 3D-Punkte (Kontrolle: verfeinerte Punkte liegen auf dem Strahl)
+		std::vector<cv::Point2d> reproj;
+		cv::projectPoints(ref.corresponding_3D_image_pts_from_point_cloud, rvec_cc_orig_copy, tvec_cc_orig_copy,
+			camera_matrix, dist_coeffs, reproj);
 
-			// Clone master image for drawing points
-			cv::Mat copy_masterimage = in_image_4_color.clone();
+		// Statistik: Wirkung der Ebenenverfeinerung und Pixelfehler der Seed-Zuordnung
+		int n_refined = 0;
+		double sum_shift = 0.0, max_shift = 0.0;     // 3D-Abstand Seed -> verfeinerter Punkt
+		double sum_seed_px = 0.0, max_seed_px = 0.0; // Pixelabstand Eingangspunkt -> Projektion des Seed-Punkts
+		double max_reproj_dev = 0.0;                 // Konsistenzcheck Hin-/Rückrechnung (erwartet ~0)
 
-			// Draw input image points on the image
-			for (const cv::Point2d& p : points_set) {
-				cv::circle(copy_masterimage, p, 5, cv::Scalar(255, 255, 0), -1); // Cyan circles for input points
-			}
+		for (size_t i = 0; i < ref.cloud_idx.size(); ++i) {
+			const cv::Point2d d_seed = points_set[ref.original_idx[i]] - ref.corresponding_2D_image_pts_from_point_cloud[i];
+			const double seed_px = std::sqrt(d_seed.x * d_seed.x + d_seed.y * d_seed.y);
+			sum_seed_px += seed_px;
+			max_seed_px = std::max(max_seed_px, seed_px);
 
-			// Draw projected image points on the image
-			for (const cv::Point2d& p : filtered_data.image_data_projected) {
-				cv::circle(copy_masterimage, p, 4, cv::Scalar(255, 0, 255), -1); // Magenta circles for projected points
-			}
+			if (!ref.refined[i]) continue;
+			n_refined++;
 
-			// Save the output image with a unique identifier
-			std::string output_image_filename = file_name_image_points[idx] + "_projected_" + std::to_string(idx) + ".png";
-			cv::imwrite(fs::path(_working_dir_matching / output_image_filename).string(), copy_masterimage);
+			const double shift = cv::norm(ref.corresponding_3D_image_pts_from_point_cloud[i] - synth_pts_3D[ref.cloud_idx[i]]);
+			sum_shift += shift;
+			max_shift = std::max(max_shift, shift);
 
-			// Export 3D referenced points to a text file with a unique identifier
-			std::string output_text_filename = file_name_image_points[idx] + "_projected_" + std::to_string(idx) + ".txt";
-			std::filesystem::path file_path = _working_dir_matching / output_text_filename;
-			std::ofstream myfile(file_path);
+			const cv::Point2d d_rep = points_set[ref.original_idx[i]] - reproj[i];
+			max_reproj_dev = std::max(max_reproj_dev, std::sqrt(d_rep.x * d_rep.x + d_rep.y * d_rep.y));
+		}
 
-			// Check if file is opened successfully
-			if (!myfile.is_open()) {
-				throw std::runtime_error("Could not open the file: " + file_path.string());
-			}
+		// Visualisierung: Eingangspunkte (cyan) und reprojizierte 3D-Punkte (magenta)
+		cv::Mat copy_masterimage = in_image_4_color.clone();
+		for (const cv::Point2d& p : points_set)
+			cv::circle(copy_masterimage, p, 5, cv::Scalar(255, 255, 0), -1);
+		for (const cv::Point2d& p : reproj)
+			cv::circle(copy_masterimage, p, 4, cv::Scalar(255, 0, 255), -1);
 
-			// Write the 3D points with shifts applied and corresponding IDs
-			for (size_t i = 0; i < filtered_data.image_data_3D.size(); ++i) {
-				myfile << std::fixed << std::setprecision(4)
-					<< filtered_data.image_data_original_idx[i] << ","
-					<< filtered_data.image_data_3D[i].x + shift_x << ","
-					<< filtered_data.image_data_3D[i].y + shift_y << ","
-					<< filtered_data.image_data_3D[i].z + shift_z << "\n";
-			}
-			myfile.close();
+		const std::string base = file_name_image_points[idx] + "_projected_" + std::to_string(idx);
+		cv::imwrite(fs::path(_working_dir_matching / (base + ".png")).string(), copy_masterimage);
 
-			// Log the count of referenced image points for the current set
-			_logfile->append(TAG + "count referenced image points for set " + std::to_string(idx) + ": " + std::to_string(filtered_data.image_data_3D.size()));
+		// Export: id, X, Y, Z, Entfernung zum Projektionszentrum (Einheiten der Punktwolke)
+		fs::path file_path = _working_dir_matching / (base + ".txt");
+		std::ofstream myfile(file_path);
+		if (!myfile.is_open()) {
+			throw std::runtime_error("Could not open the file: " + file_path.string());
+		}
+
+		for (size_t i = 0; i < ref.cloud_idx.size(); ++i) {
+			const cv::Point3d& P = ref.corresponding_3D_image_pts_from_point_cloud[i];
+			myfile << std::fixed << std::setprecision(4)
+				<< ref.original_idx[i] << ","
+				<< P.x + shift_x << "," << P.y + shift_y << "," << P.z + shift_z << ","
+				<< ref.ray_dist[i] << "\n"; // Entfernung: ref.depth[i]; für Lotabstand statt entfernung: ref.ray_dist[i]
+		}
+		myfile.close();
+
+		const size_t n_hits = ref.cloud_idx.size();
+		_logfile->append(TAG + "set " + std::to_string(idx) + ": " + std::to_string(n_hits) + "/" +
+			std::to_string(points_set.size()) + " image points referenced via rays, " +
+			std::to_string(n_refined) + " with plane refinement");
+		_logfile->append(TAG + "  seed point offset in image [px], mean/max: " +
+			std::to_string(sum_seed_px / n_hits) + "/" + std::to_string(max_seed_px));
+		if (n_refined > 0) {
+			_logfile->append(TAG + "  shift seed -> plane point [pointcloud units], mean/max: " +
+				std::to_string(sum_shift / n_refined) + "/" + std::to_string(max_shift));
+		}
+		if (max_reproj_dev > 1e-3) {
+			_logfile->append(TAG + "WARNING: reprojection of refined points deviates by up to " +
+				std::to_string(max_reproj_dev) + " px - check pose/undistortion handling.");
 		}
 	}
 }
 
 
-
-Matching::FilteredData Matching::filter_pts_by_distance(
-	const std::vector<cv::Point2d>& list1,
-	const std::vector<cv::Point2d>& list2,
-	const std::vector<cv::Point3d>& list2_3d,
-	double distanceThreshold) 
-{
-	std::vector<cv::Point2d> filtered_list1;       // Filtered points from list1
-	std::vector<cv::Point2d> filtered_list2;       // Filtered points from list2
-	std::vector<cv::Point3d> filtered_list2_3d;    // Filtered 3D points corresponding to list2
-	std::vector<int> filtered_idx;                 // Indices of points retained after filtering
-	int counter = 0;
-
-	// Loop through all pairs of 2D points in list1 and list2
-	for (size_t i = 0; i < list1.size(); ++i) {
-		const auto& point1 = list1[i];
-		const auto& point2 = list2[i];
-		const auto& point2_3D = list2_3d[i];
-
-		// Check if the Euclidean distance between points is within the threshold
-		if (euclidean_distance(point1, point2) < distanceThreshold) {
-			filtered_idx.push_back(counter);              // Store index of the point
-			filtered_list1.push_back(point1);             // Store point from list1
-			filtered_list2.push_back(point2);             // Store point from list2
-			filtered_list2_3d.push_back(point2_3D);       // Store corresponding 3D point
-		}
-
-		counter++;
-	}
-	return FilteredData{ filtered_idx, filtered_list1, filtered_list2, filtered_list2_3d };
-}
 
 
 
